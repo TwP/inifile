@@ -149,10 +149,220 @@ booleans, integers, floats, and empty strings are cast to `nil`.
 
 Pretty basic stuff.
 
+Values that come from an environment variable (see
+[Environment Variables](#environment-variables)) are never type cast. A value
+that is only a `${SECTION:NAME}` or `${NAME}` reference (see
+[Referring to Earlier Values](#referring-to-earlier-values)) keeps the type of
+the variable it refers to.
+
+### Environment Variables
+
+A value can be taken from an environment variable. This keeps secrets such as
+passwords out of the INI file. Write `ENV['NAME']` or `ENV["NAME"]` where the
+value belongs, and the content of the environment variable `NAME` is used when
+the INI text is parsed. A reference can be the whole value or just a part of
+it.
+
+Here is a file called `db.ini`:
+
+    [env]
+    org_home = ENV['ORG_HOME']
+
+    [app]
+    app = sample
+
+    [db]
+    username = ENV['DB_POSTGRES_USER']
+    password = ENV['DB_POSTGRES_PASSWORD']
+    server   = ENV['DB_POSTGRES_SERVER']
+    port     = ENV['DB_POSTGRES_PORT']
+    log_dir  = ENV['ORG_HOME']/logs
+
+Set the variables in your shell (tcsh) and load the file:
+
+    % setenv ORG_HOME /efs
+    % setenv DB_POSTGRES_USER dbuser
+    % setenv DB_POSTGRES_PASSWORD secret
+    % setenv DB_POSTGRES_SERVER db.example.com
+    % setenv DB_POSTGRES_PORT 5432
+
+Then read the file from Ruby:
+
+    ini = IniFile.load('db.ini')
+    ini['db']['username']   #=> "dbuser"
+    ini['db']['server']     #=> "db.example.com"
+    ini['db']['port']       #=> "5432"
+    ini['db']['log_dir']    #=> "/efs/logs"
+
+#### Missing variables
+
+A reference to a variable that is not set raises an `IniFile::Error` that names
+the variable and shows the line:
+
+    IniFile.load('db.ini')
+    #=> IniFile::Error: Environment variable DB_POSTGRES_USER is not set: "username = ENV['DB_POSTGRES_USER']"
+
+A variable that is set but empty gives an empty String.
+
+#### Types
+
+A value taken from the environment is always a String and is used exactly as
+it is. It is not type cast, so `5432` stays the String `"5432"` and `0123` and
+`true` keep their text. It is not unescaped, it is not scanned for comment
+characters, and it is not scanned for further references. Convert it yourself
+when you need another type:
+
+    ini['db']['port'].to_i   #=> 5432
+
+A value that mixes plain text and a reference is also a String. The plain text
+around the reference is unescaped like any other value, so `\t` is a tab.
+
+#### What counts as a reference
+
+* `NAME` must be a valid variable name: letters, digits and underscores, not
+  starting with a digit. Text such as `ENV[NAME]`, `ENV['1ABC']` or
+  `MYENV['NAME']` is left alone.
+* Putting the whole value in double quotes turns the reference off, so
+  `"ENV['NAME']"` is the literal text `ENV['NAME']`.
+* References are only looked for when INI text is parsed. Values you assign
+  yourself, or pass in a Hash with `:content`, are never expanded.
+
+#### Turning it off
+
+Expansion is on by default. Pass `:env => false` to `IniFile.load` or
+`IniFile.new` to read the text as it is:
+
+    ini = IniFile.load('db.ini', :env => false)
+    ini['db']['username']   #=> "ENV['DB_POSTGRES_USER']"
+
+Do this for INI content you do not trust, because otherwise the content can
+read any environment variable.
+
+#### Writing the file back
+
+`write` and `save` keep the references by default, so a secret taken from the
+environment does not end up in the file. A value that was read from a
+reference and has not been changed since is written back as its original text.
+This covers the `${SECTION:NAME}` and `${NAME}` references of the next section
+too:
+
+    ini.write                         # password = ENV['DB_POSTGRES_PASSWORD']
+
+The references survive `dup`, `clone` and `merge`: when an IniFile is merged
+in, its references are carried over. A value you changed is written as it is.
+The same goes for the values of a section you replace with
+`ini['db'] = { ... }`, a section you delete and create again, and a plain Hash
+you merge in.
+
+Pass `:expand_env => true` to write the real values instead. This replaces
+`${SECTION:NAME}` and `${NAME}` references as well:
+
+    ini.write(:filename => 'copy.ini', :expand_env => true)
+                                      # password = secret
+
+`to_s` always shows the expanded values:
+
+    puts ini.to_s                     # password = secret
+
+### Referring to Earlier Values
+
+A value can refer to a variable that was set earlier in the same INI file. This
+keeps text that is used in several places in one spot. There are two forms:
+
+* `${SECTION:NAME}` refers to the variable `NAME` in the section `SECTION`.
+* `${NAME}` refers to the variable `NAME` in the section the line is in, so the
+  section name can be left out.
+
+Here is a file called `paths.ini`:
+
+    [env]
+    org_run = /efs/run
+
+    [app]
+    app = sample
+
+    [paths]
+    base          = ${env:org_run}/${app:app}
+    data          = ${base}/data
+    result        = ${base}/res
+    prefix_result = res
+
+Reading it gives:
+
+    ini = IniFile.load('paths.ini')
+    ini['paths']['base']     #=> "/efs/run/sample"
+    ini['paths']['data']     #=> "/efs/run/sample/data"
+    ini['paths']['result']   #=> "/efs/run/sample/res"
+
+#### Rules
+
+* The variable must have been set earlier in the file. With `${SECTION:NAME}`
+  it can be in any section, including the current one. With `${NAME}` it must
+  be in the current section. A reference to a variable that is not set yet, or
+  not at all, raises an `IniFile::Error` that names the reference:
+
+      IniFile::Error: Variable ${nope} has not been set earlier in the file: "x = ${nope}"
+
+  A `${NAME}` that is meant for another section needs the section name. The
+  same name in a different section is a different variable, so `${base}` in
+  `[other]` does not see `base` from `[paths]`.
+
+* A value that is only a reference gets the referenced value with its type, so
+  `port = ${db:port}` is an Integer when `db:port` is one. When a reference is
+  mixed with other text the values are inserted as text and the result is a
+  String. An empty value (`nil`) becomes empty text.
+* It works together with `ENV['NAME']` references in one value, for example
+  `bin = ENV['ORG_HOME']/${app:app}/bin`. The text that is inserted for a
+  reference is used as it is and is not scanned for further references.
+* `SECTION` and `NAME` must match exactly, including case and spaces. Neither
+  can be empty and neither can contain a colon or a closing brace. Text such
+  as `${}`, `${:name}`, `${section:}`, `${a:b:c}`, an unclosed `${name` or
+  `$section:name` is left alone.
+* Every other `${...}` is a reference, including `${HOME}`. That is not an
+  environment variable: use `ENV['HOME']` for that. Shell text such as
+  `${HOME}` or `${NAME:-default}` in a value raises an error, so quote the
+  value or turn interpolation off (see below) if you need it as plain text.
+* Putting the whole value in double quotes turns the references off, so
+  `"${app:app}"` is the literal text `${app:app}`.
+* References are only looked for when INI text is parsed, like `ENV['NAME']`.
+
+#### Turning it off
+
+References are replaced by default. Pass `:interpolate => false` to
+`IniFile.load` or `IniFile.new` to read the text as it is. Do this, or quote the
+value, if a value contains text that only looks like a reference, such as the
+shell text `${HOME}`:
+
+    ini = IniFile.load('paths.ini', :interpolate => false)
+    ini['paths']['base']   #=> "${env:org_run}/${app:app}"
+    ini['paths']['data']   #=> "${base}/data"
+
+#### Writing back
+
+A value with `${SECTION:NAME}` or `${NAME}` references is written back with its
+original text, as described for `ENV['NAME']` above. This also keeps a secret
+hidden when it reaches a value through a reference. If `db:password` comes from
+the environment, then `url = pg://${db:user}:${db:password}@host` is written
+with the references and not with the password.
+
+The references are written as they were read, so the variables they refer to
+must still be set earlier in the file when it is read again. For `${NAME}` that
+means earlier in the same section. That holds for a file that is read and
+written back. Keep it in mind if you reorder sections or properties, or add
+references yourself. `:expand_env => true` writes the values instead.
+
 Install
 -------
 
     gem install inifile
+
+That installs the released gem. The environment variable and `${...}` features
+described above are in version 3.1.0 and later, so to get them from a checkout
+of this repository build and install the gem yourself:
+
+    mkdir -p pkg
+    gem build inifile.gemspec -o pkg/inifile.gem
+    gem install pkg/inifile.gem
 
 
 Testing
@@ -161,6 +371,10 @@ Testing
 To run the tests:
 
     $ rake
+
+or, without rake:
+
+    $ ruby test/test_inifile.rb
 
 
 Examples
@@ -171,6 +385,25 @@ Examples
     myini.each_section do |section|
       puts "I want #{myini[section]['somevar']} printed here!"
     end
+
+Reading a password from the environment instead of keeping it in the file (see
+[Environment Variables](#environment-variables)):
+
+    # db.ini contains:  password = ENV['DB_POSTGRES_PASSWORD']
+    myini = IniFile.load('db.ini')
+    myini['db']['password']   #=> the content of DB_POSTGRES_PASSWORD
+    myini.save                # db.ini still contains the ENV['...'] reference
+
+Reusing a value inside a file with `${NAME}` and `${SECTION:NAME}` (see
+[Referring to Earlier Values](#referring-to-earlier-values)):
+
+    # paths.ini contains:
+    #   [paths]
+    #   base = /efs/run
+    #   data = ${base}/data
+    myini = IniFile.load('paths.ini')
+    myini['paths']['data']    #=> "/efs/run/data"
+    myini.save                # paths.ini still contains ${base}/data
 
 Contributing
 ------------

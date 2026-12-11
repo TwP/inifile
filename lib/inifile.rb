@@ -6,7 +6,7 @@ class IniFile
   include Enumerable
 
   class Error < StandardError; end
-  VERSION = '3.0.0'
+  VERSION = '3.1.0'
 
   # Public: Open an INI file and load the contents.
   #
@@ -16,6 +16,11 @@ class IniFile
   #            :parameter - String used to separate parameter and value
   #            :encoding  - Encoding String for reading / writing
   #            :default   - The String name of the default global section
+  #            :env       - Boolean; replace ENV['NAME'] references in values
+  #                         with the environment variable (default: true)
+  #            :interpolate - Boolean; replace ${SECTION:NAME} and ${NAME}
+  #                           references in values with the value set earlier
+  #                           in the file (default: true)
   #
   # Examples
   #
@@ -49,6 +54,11 @@ class IniFile
   #   :parameter - String used to separate parameter and value
   #   :encoding  - Encoding String for reading / writing
   #   :default   - The String name of the default global section
+  #   :env       - Boolean; replace ENV['NAME'] references in values with
+  #                the environment variable (default: true)
+  #   :interpolate - Boolean; replace ${SECTION:NAME} and ${NAME} references
+  #                  in values with the value set earlier in the file
+  #                  (default: true)
   #   :filename  - The filename as a String
   #
   # Examples
@@ -70,6 +80,9 @@ class IniFile
     @param    = opts.fetch(:parameter, '=')
     @encoding = opts.fetch(:encoding, nil)
     @default  = opts.fetch(:default, 'global')
+    @env      = opts.fetch(:env, true)
+    @interpolate = opts.fetch(:interpolate, true)
+    @refs = {}
     @filename = opts.fetch(:filename, nil)
     content   = opts.fetch(:content, nil)
 
@@ -85,20 +98,31 @@ class IniFile
   # unspecified, the currently configured filename and encoding will be used.
   # Otherwise the filename and encoding can be specified in the options hash.
   #
+  # A value that was read from an ENV['NAME'] or ${SECTION:NAME} reference and
+  # has not been changed since is written back as that reference, so secrets
+  # taken from the environment do not end up in the file. Use the :expand_env
+  # option to write the actual values instead.
+  #
   # opts - The default options Hash
-  #        :filename - The filename as a String
-  #        :encoding - The encoding as a String
+  #        :filename   - The filename as a String
+  #        :encoding   - The encoding as a String
+  #        :expand_env - Boolean; write the values of ENV['NAME'] and
+  #                      ${SECTION:NAME} references instead of the
+  #                      references (default: false)
   #
   # Returns this IniFile instance.
   def write( opts = {} )
-    filename = opts.fetch(:filename, @filename)
-    encoding = opts.fetch(:encoding, @encoding)
+    filename   = opts.fetch(:filename, @filename)
+    encoding   = opts.fetch(:encoding, @encoding)
+    expand_env = opts.fetch(:expand_env, false)
     mode = encoding ? "w:#{encoding}" : "w"
 
     File.open(filename, mode) do |f|
       @ini.each do |section,hash|
         f.puts "[#{section}]"
-        hash.each {|param,val| f.puts "#{param} #{@param} #{escape_value val}"}
+        hash.each do |param,val|
+          f.puts "#{param} #{@param} #{format_value(section, param, val, expand_env)}"
+        end
         f.puts
       end
     end
@@ -130,7 +154,8 @@ class IniFile
   end
   alias :restore :read
 
-  # Returns this IniFile converted to a String.
+  # Returns this IniFile converted to a String. Values read from ENV['NAME']
+  # references are shown expanded.
   def to_s
     s = []
     @ini.each do |section,hash|
@@ -198,6 +223,8 @@ class IniFile
         end
     end
 
+    merge_refs(other)
+
     self
   end
 
@@ -248,7 +275,9 @@ class IniFile
   #
   # Returns the deleted section Hash.
   def delete_section( section )
-    @ini.delete section.to_s
+    deleted = @ini.delete section.to_s
+    drop_refs section.to_s
+    deleted
   end
 
   # Public: Get the section Hash by name. If the section does not exist, then
@@ -280,6 +309,8 @@ class IniFile
   # Returns the value Hash.
   def []=( section, value )
     @ini[section.to_s] = value
+    drop_refs section.to_s
+    value
   end
 
   # Public: Create a Hash containing only those INI file sections whose names
@@ -320,37 +351,26 @@ class IniFile
     super
     @ini.each_value {|h| h.freeze}
     @ini.freeze
-    self
-  end
-
-  # Public: Mark this IniFile as tainted -- this will traverse each section
-  # marking each as tainted.
-  #
-  # Returns this IniFile.
-  def taint
-    super
-    @ini.each_value {|h| h.taint}
-    @ini.taint
+    @refs.each_value {|h| h.freeze}
+    @refs.freeze
     self
   end
 
   # Public: Produces a duplicate of this IniFile. The duplicate is independent
   # of the original -- i.e. the duplicate can be modified without changing the
-  # original. The tainted state of the original is copied to the duplicate.
+  # original.
   #
   # Returns a new IniFile.
   def dup
     other = super
     other.instance_variable_set(:@ini, Hash.new {|h,k| h[k] = Hash.new})
     @ini.each_pair {|s,h| other[s].merge! h}
-    other.taint if self.tainted?
     other
   end
 
   # Public: Produces a duplicate of this IniFile. The duplicate is independent
   # of the original -- i.e. the duplicate can be modified without changing the
-  # original. The tainted state and the frozen state of the original is copied
-  # to the duplicate.
+  # original. The frozen state of the original is copied to the duplicate.
   #
   # Returns a new IniFile.
   def clone
@@ -396,8 +416,11 @@ class IniFile
   #
   # Returns this IniFile.
   def parse( content )
-    parser = Parser.new(@ini, @param, @comment, @default)
+    return self unless content
+
+    parser = Parser.new(@ini, @param, @comment, @default, @env, @interpolate)
     parser.parse(content)
+    @refs = parser.refs
     self
   end
 
@@ -411,6 +434,29 @@ class IniFile
     attr_accessor :property
     attr_accessor :value
 
+    # Hash of the values that were expanded from ENV['NAME'] or ${SECTION:NAME}
+    # references. It is keyed by section name and then by property name, and
+    # each entry is a frozen pair of the original text and the expanded value.
+    attr_reader :refs
+
+    # Matches a reference to an environment variable, ENV['NAME'] or
+    # ENV["NAME"]. NAME must be a valid variable name and the reference must
+    # not be glued to a preceding word character (so MYENV['NAME'] is plain
+    # text).
+    ENV_REFERENCE = %r/\bENV\[(?<q>['"])(?<env>[A-Za-z_]\w*)\k<q>\]/
+
+    # Matches a reference to a variable that was set earlier in the INI file,
+    # ${SECTION:NAME}, or ${NAME} for a variable in the current section.
+    # Neither SECTION nor NAME can be empty, and neither can contain a colon or
+    # a closing brace.
+    VAR_REFERENCE = %r/\$\{(?:(?<section>[^:}]+):)?(?<name>[^:}]+)\}/
+
+    # Matches a value that is a single ${SECTION:NAME} reference.
+    WHOLE_VAR_REFERENCE = %r/\A#{VAR_REFERENCE}\z/
+
+    # Matches either kind of reference.
+    REFERENCE = Regexp.union(ENV_REFERENCE, VAR_REFERENCE)
+
     # Create a new IniFile::Parser that can be used to parse the contents of
     # an .ini file.
     #
@@ -418,10 +464,17 @@ class IniFile
     # param   - String used to separate parameter and value
     # comment - String containing the comment character(s)
     # default - The String name of the default global section
+    # env     - Boolean; replace ENV['NAME'] references in values with the
+    #           environment variable (default: true)
+    # interpolate - Boolean; replace ${SECTION:NAME} and ${NAME} references in
+    #           values with the value set earlier in the file (default: true)
     #
-    def initialize( hash, param, comment, default )
+    def initialize( hash, param, comment, default, env = true, interpolate = true )
       @hash = hash
       @default = default
+      @env = env
+      @interpolate = interpolate
+      @refs = {}
 
       comment = comment.to_s.empty? ? "\\z" : "\\s*(?:[#{comment}].*)?\\z"
 
@@ -509,7 +562,9 @@ class IniFile
       continuation = false
 
       @hash.clear
+      @refs = {}
       @line = nil
+      @section_name = nil
       self.section = nil
 
       content.each_line do |line|
@@ -522,6 +577,7 @@ class IniFile
           when @ignore_regexp
             nil
           when @section_regexp
+            @section_name = $1
             self.section = @hash[$1]
           when @property_regexp
             self.property = $1.strip
@@ -550,22 +606,138 @@ class IniFile
     # Store the property/value pair in the currently active section. This
     # method checks for continuation of the value to the next line.
     #
+    # An unquoted value may contain references to environment variables
+    # written as ENV['NAME'] or ENV["NAME"]. Each reference is replaced by the
+    # value of that variable, and IniFile::Error is raised if the variable is
+    # not set. The environment text is inserted verbatim and is never
+    # typecast.
+    #
+    # It may also contain references to variables that were set earlier in the
+    # file, written as ${SECTION:NAME}, or as ${NAME} for a variable of the
+    # current section. A value that is a single such reference gets the value
+    # of that variable with its type. Otherwise the values are inserted as text
+    # and the result is a String. IniFile::Error is raised if the variable has
+    # not been set yet.
+    #
+    # Putting the whole value in double quotes keeps references as plain text.
+    # The original text of a value with references is remembered (see refs) so
+    # that it can be written back.
+    #
     # Returns nil.
     def process_property
       property.strip!
       value.strip!
 
-      self.value = $1 if value =~ %r/\A"(.*)(?<!\\)"\z/m
+      quoted = value =~ %r/\A"(.*)(?<!\\)"\z/m
+      self.value = $1 if quoted
 
-      section[property] = typecast(value)
+      if !quoted && references?(value)
+        raw = value.dup
+        expanded = expand_references(value)
+        section[property] = expanded
+        remember_ref(raw, expanded)
+      else
+        section[property] = typecast(value)
+        forget_ref
+      end
 
       self.property = nil
       self.value = nil
     end
 
+    # Returns true if the value contains a reference that is switched on.
+    def references?( value )
+      (@env && value =~ ENV_REFERENCE) || (@interpolate && value =~ VAR_REFERENCE)
+    end
+
+    # Replace every reference found in the value. The literal text between
+    # references is unescaped like any other value. The text that is inserted
+    # for a reference is used as it is and is not scanned for further
+    # references. A value that is a single ${SECTION:NAME} reference gets a
+    # copy of the referenced value with its type.
+    #
+    # value - The String value containing at least one reference.
+    #
+    # Returns the expanded value.
+    # Raises IniFile::Error if a referenced variable is not set.
+    def expand_references( value )
+      text = unescape_value(value.dup)
+
+      if @interpolate && (whole = WHOLE_VAR_REFERENCE.match(text))
+        return copy_of(variable_value(whole))
+      end
+
+      text.gsub(REFERENCE) do
+        match = Regexp.last_match
+        if match[:env]
+          @env ? environment_value(match[:env]) : match[0]
+        else
+          @interpolate ? variable_value(match).to_s : match[0]
+        end
+      end
+    end
+
+    # Returns the content of the environment variable.
+    # Raises IniFile::Error if it is not set.
+    def environment_value( name )
+      ENV.fetch(name) { error "Environment variable #{name} is not set" }
+    end
+
+    # Returns the value that a ${SECTION:NAME} or ${NAME} reference refers to.
+    # A reference without a section refers to the current section. This does
+    # not create the section if it is missing.
+    #
+    # reference - The MatchData of a VAR_REFERENCE.
+    #
+    # Raises IniFile::Error if the variable has not been set earlier.
+    def variable_value( reference )
+      key    = reference[:section] || section_name
+      values = @hash.key?(key) ? @hash[key] : {}
+      values.fetch(reference[:name]) do
+        error "Variable #{reference[0]} has not been set earlier in the file"
+      end
+    end
+
+    # Returns a copy of the value that can be changed without changing the
+    # original.
+    def copy_of( value )
+      value.is_a?(String) ? value.dup : value
+    end
+
+    # Remember how the value of the current property was written, so that it
+    # can be written back without exposing the text of environment variables.
+    # Both the original text and the expanded value are kept as frozen copies,
+    # which lets a later change to the value be detected.
+    #
+    # raw      - The original String value containing references.
+    # expanded - The value after expansion.
+    #
+    # Returns nil.
+    def remember_ref( raw, expanded )
+      copy = expanded.is_a?(String) ? expanded.dup.freeze : expanded
+      pair = [raw.freeze, copy].freeze
+      (@refs[section_name] ||= {})[property] = pair
+      nil
+    end
+
+    # Forget the reference remembered for the current property, because a
+    # later property with the same name replaces its value.
+    #
+    # Returns nil.
+    def forget_ref
+      refs = @refs[section_name]
+      refs.delete(property) if refs
+      nil
+    end
+
+    # Returns the name of the current section.
+    def section_name
+      @section_name ||= @default
+    end
+
     # Returns the current section Hash.
     def section
-      @section ||= @hash[@default]
+      @section ||= @hash[section_name]
     end
 
     # Raise a parse error using the given message and appending the current line
@@ -622,6 +794,49 @@ class IniFile
       }
       value
     end
+  end
+
+  private
+
+  # Returns the String to write for the value of a parameter. A value that
+  # was read from an ENV['NAME'] or ${SECTION:NAME} reference and has not been
+  # changed since is returned as its original text, unless expand_env is true.
+  def format_value( section, param, val, expand_env )
+    raw, expanded = @refs.fetch(section, {})[param]
+    return raw if raw && !expand_env && val == expanded
+
+    escape_value val
+  end
+
+  # Carry over the ENV['NAME'] references of the other IniFile (or Hash of
+  # sections) that was just merged into this one. A value that came from the
+  # other side without a reference is no longer a reference here.
+  def merge_refs( other )
+    from_ini   = other.is_a?(IniFile)
+    sections   = from_ini ? other.instance_variable_get(:@ini) : other
+    other_refs = from_ini ? other.instance_variable_get(:@refs) : {}
+    refs = Hash[@refs.map { |name, hash| [name, hash.dup] }]
+
+    sections.each do |name, hash|
+      (hash || {}).each_key do |param|
+        if (ref = other_refs.fetch(name, {})[param])
+          (refs[name] ||= {})[param] = ref
+        elsif refs.key?(name)
+          refs[name].delete(param)
+        end
+      end
+    end
+
+    @refs = refs
+    nil
+  end
+
+  # Forget the ENV['NAME'] references of a section.
+  def drop_refs( section )
+    return nil unless @refs.key?(section)
+
+    @refs = @refs.reject { |name, _| name == section }
+    nil
   end
 
 end  # IniFile
