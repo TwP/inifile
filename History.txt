@@ -1,3 +1,55 @@
+== 3.1.0 / 2026-12-11
+
+Major Enhancements [Juha Korpela]
+  - Values can be taken from environment variables by writing ENV['NAME'] or
+    ENV["NAME"]; a reference can be the whole value or a part of it, as in
+    ENV['HOME']/logs
+  - write and save keep the ENV['NAME'] references in the file instead of the
+    values taken from the environment, so secrets such as passwords are not
+    written to disk
+  - A value can refer to a variable that was set earlier in the file with
+    ${SECTION:NAME}, as in base = ${env:org_run}/${app:app}; ${NAME} refers to
+    a variable of the current section, as in data = ${base}/data
+Enhancements [Juha Korpela]
+  - A reference to a variable that is not set raises IniFile::Error naming the
+    variable and the line
+  - Values taken from the environment are always Strings: the text is inserted
+    as it is and is never type cast, unescaped or scanned for comments
+  - A quoted value such as "ENV['NAME']" is kept as literal text
+  - New :env option for IniFile.new and IniFile.load; :env => false turns the
+    expansion off (it is on by default)
+  - New :expand_env option for write and save; :expand_env => true writes the
+    real values instead of the references
+  - to_s shows the expanded values
+  - A value that was changed after reading is written as it is; references
+    are kept through dup, clone and merge
+  - IniFile::Parser.new takes an optional env argument and has a refs
+    reader
+  - README: new Environment Variables section
+  - A ${SECTION:NAME} or ${NAME} reference to a variable that is not set
+    earlier in the file raises IniFile::Error naming the reference
+  - A value that is only a ${SECTION:NAME} or ${NAME} reference keeps the type
+    of the variable it refers to; mixed with other text the result is a String
+  - ENV['NAME'] and ${SECTION:NAME} references can be used in one value
+  - New :interpolate option for IniFile.new and IniFile.load;
+    :interpolate => false turns the ${SECTION:NAME} and ${NAME} references off
+    (they are on by default)
+  - write and save keep ${SECTION:NAME} and ${NAME} references as they were
+    written, so a secret that reaches a value through a reference stays
+    hidden; :expand_env => true writes the values
+  - IniFile::Parser.new takes an optional interpolate argument
+  - README: new Referring to Earlier Values section
+Bug Fixes [Juha Korpela]
+  - dup, clone and merge no longer raise NoMethodError on Ruby 3.2 and later
+Changes [Juha Korpela]
+  - ENV['NAME'] in a value is now expanded by default; a value that must keep
+    that text has to be quoted or read with :env => false
+  - ${SECTION:NAME} and ${NAME} in a value are now replaced by default, so
+    shell text such as ${HOME} in a value raises IniFile::Error; a value that
+    must keep that text has to be quoted or read with :interpolate => false
+  - Removed IniFile#taint and the copying of the tainted state by dup and
+    clone (taint was removed from Ruby in 3.2)
+
 == 2.0.2 / 2012-09-14
 
 Bug Fixes
