@@ -8,6 +8,9 @@ require 'test/unit'
 
 class TestIniFile < Test::Unit::TestCase
 
+  # Tainting stopped working in Ruby 2.7 and was removed in 3.2
+  TAINTING = RUBY_VERSION < '2.7'
+
   def setup
     @ini_file = IniFile.new(:filename => 'test/data/good.ini')
     @contents = [
@@ -58,7 +61,7 @@ class TestIniFile < Test::Unit::TestCase
   def test_clone
     clone = @ini_file.clone
     assert_equal @ini_file, clone
-    assert !clone.tainted?
+    assert !clone.tainted? if TAINTING
     assert !clone.frozen?
 
     # the clone should be completely independent of the original
@@ -67,17 +70,17 @@ class TestIniFile < Test::Unit::TestCase
 
     # the tainted state is copied to clones
     @ini_file.taint
-    assert @ini_file.tainted?
+    assert @ini_file.tainted? if TAINTING
 
     clone = @ini_file.clone
-    assert clone.tainted?
+    assert clone.tainted? if TAINTING
 
     # the frozen state is also copied to clones
     @ini_file.freeze
     assert @ini_file.frozen?
 
     clone = @ini_file.clone
-    assert clone.tainted?
+    assert clone.tainted? if TAINTING
     assert clone.frozen?
   end
 
@@ -94,7 +97,7 @@ class TestIniFile < Test::Unit::TestCase
   def test_dup
     dup = @ini_file.dup
     assert_equal @ini_file, dup
-    assert !dup.tainted?
+    assert !dup.tainted? if TAINTING
     assert !dup.frozen?
 
     # the duplicate should be completely independent of the original
@@ -103,17 +106,17 @@ class TestIniFile < Test::Unit::TestCase
 
     # the tainted state is copied to duplicates
     @ini_file.taint
-    assert @ini_file.tainted?
+    assert @ini_file.tainted? if TAINTING
 
     dup = @ini_file.dup
-    assert dup.tainted?
+    assert dup.tainted? if TAINTING
 
     # the frozen state, however, is not
     @ini_file.freeze
     assert @ini_file.frozen?
 
     dup = @ini_file.dup
-    assert dup.tainted?
+    assert dup.tainted? if TAINTING
     assert !dup.frozen?
   end
 
@@ -312,6 +315,10 @@ class TestIniFile < Test::Unit::TestCase
   end
 
   def test_taint
+    assert_same @ini_file, @ini_file.taint
+    return unless TAINTING
+
+    @ini_file = IniFile.new(:filename => 'test/data/good.ini')
     assert_equal false, @ini_file.tainted?
     @ini_file.each_section do |s|
       assert_equal false, @ini_file[s].tainted?
