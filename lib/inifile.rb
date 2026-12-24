@@ -324,10 +324,12 @@ class IniFile
   end
 
   # Public: Mark this IniFile as tainted -- this will traverse each section
-  # marking each as tainted.
+  # marking each as tainted. Does nothing on Ruby 3.2+, where tainting was
+  # removed.
   #
   # Returns this IniFile.
   def taint
+    return self unless defined?(super)
     super
     @ini.each_value {|h| h.taint}
     @ini.taint
@@ -343,7 +345,7 @@ class IniFile
     other = super
     other.instance_variable_set(:@ini, Hash.new {|h,k| h[k] = Hash.new})
     @ini.each_pair {|s,h| other[s].merge! h}
-    other.taint if self.tainted?
+    other.taint if respond_to?(:tainted?) && tainted?
     other
   end
 
